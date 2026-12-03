@@ -1,0 +1,373 @@
+name: WebMethodsISNonProdDeploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      buildToDeploy:
+        description: "Build to deploy, e.g. build.10.15.131"
+        required: true
+        type: string
+
+      targetEnvironment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - "DEV"
+          - "QA"
+          - "TEST"
+        default: "DEV"
+
+      projectName:
+        description: "ABE/CI-CD project name"
+        required: true
+        type: string
+
+      submodule:
+        description: "Submodule / Application Area"
+        required: true
+        type: choice
+        options:
+          - A2A
+          - B2B
+          - B2C
+          - LOG
+        default: A2A
+
+      targetISGroupAlias:
+        description: "Target IS Group Alias (Keep 'AUTO' to resolve to e.g. b2b_test_group, or specify custom alias)"
+        required: true
+        type: string
+        default: "AUTO"
+
+permissions:
+  contents: read
+
+jobs:
+  WebMethodsISNonProdDeploy:
+    if: |
+      (github.ref == 'refs/heads/main' &&
+       contains(vars.PROD_TEAM_USERS, format(',{0},', github.actor))) ||
+      (github.ref == 'refs/heads/develop' &&
+       contains(vars.NONPROD_TEAM_USERS, format(',{0},', github.actor)))
+    runs-on:
+      - self-hosted
+      - Windows
+
+    concurrency:
+      group: webmethods-${{ inputs.targetEnvironment }}-${{ inputs.projectName }}
+      cancel-in-progress: false
+
+    env:
+      # ============================================================
+      # CI/CD Installation / Workspace Configuration
+      # ============================================================
+      CICD_HOME: C:/ibm-devops/is/cicd
+      CICD_SCRIPTS_HOME: C:/ibm-devops/is/scripts
+      SAG_BUILD_HOME: C:/SoftwareAG11_ABE/WebMethods1015
+      SAG_HOME: C:/SoftwareAG11_ABE
+      ANT_HOME: C:/SoftwareAG11_ABE/common/lib/ant
+      JAVA_HOME: C:/SoftwareAG11_ABE/jvm/jvm
+
+      # ============================================================
+      # Build Repository & Inputs
+      # ============================================================
+      BUILD_ROOT_DIR: C:/ibm-devops/is/process/Build
+      BUILD_TO_DEPLOY: ${{ inputs.buildToDeploy }}
+      INPUT_TARGET_ENVIRONMENT: ${{ inputs.targetEnvironment }}
+      INPUT_PROJECT_NAME: ${{ inputs.projectName }}
+      INPUT_SUBMODULE: ${{ inputs.submodule }}
+      INPUT_TARGET_SERVER: ${{ inputs.targetISGroupAlias }}
+      IS_CLUSTER: "true"
+
+    steps:
+      # ============================================================
+      # 1. Validate Deployment Inputs & Resolve Target Server
+      # ============================================================
+      - name: Validate Deployment Inputs
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Write-Host "=================================================="
+          Write-Host "Validating deployment inputs & resolving target group"
+          Write-Host "=================================================="
+
+          # --------------------------------------------------------
+          # Project Name & Build Name Sanity
+          # --------------------------------------------------------
+          $ProjectName = "$env:INPUT_PROJECT_NAME".Trim()
+          if ([string]::IsNullOrEmpty($ProjectName) -or $ProjectName -match '[/\\:]' -or $ProjectName.Contains('..')) {
+            Write-Host "::error::Invalid or missing project name: [$env:INPUT_PROJECT_NAME]"
+            exit 1
+          }
+
+          $BuildToDeploy = "$env:BUILD_TO_DEPLOY".Trim()
+          if ([string]::IsNullOrEmpty($BuildToDeploy) -or $BuildToDeploy -match '[/\\]' -or $BuildToDeploy.Contains('..')) {
+            Write-Host "::error::Invalid build name: [$BuildToDeploy]. Use a directory name like build.10.15.131."
+            exit 1
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:INPUT_TARGET_ENVIRONMENT)) {
+            Write-Host "::error::Target environment is required."
+            exit 1
+          }
+
+          # --------------------------------------------------------
+          # Map Submodule & Server Prefix
+          # --------------------------------------------------------
+          switch -Regex ($env:INPUT_SUBMODULE) {
+            '^(A2A|ccg-webmethods-na-a2a)$' { $SubmoduleName = 'A2A'; $SubmodulePrefix = 'a2a'; break }
+            '^(B2B|ccg-webmethods-na-b2b)$' { $SubmoduleName = 'B2B'; $SubmodulePrefix = 'b2b'; break }
+            '^(B2C|ccg-webmethods-na-b2c)$' { $SubmoduleName = 'B2C'; $SubmodulePrefix = 'b2c'; break }
+            '^(LOG|ccg-webmethods-na-log)$' { $SubmoduleName = 'LOG'; $SubmodulePrefix = 'log'; break }
+            default {
+              Write-Host "::error::Unsupported submodule: [$env:INPUT_SUBMODULE]"
+              exit 1
+            }
+          }
+
+          # --------------------------------------------------------
+          # Auto-Resolve Target Group Alias: <prefix>_<env>_group
+          # e.g. b2b_test_group, a2a_dev_group, b2c_qa_group, log_test_group
+          # --------------------------------------------------------
+          $EnvLower   = $env:INPUT_TARGET_ENVIRONMENT.ToLower()
+          $AutoServer = "${SubmodulePrefix}_${EnvLower}_group"
+
+          $UserTargetServer = "$env:INPUT_TARGET_SERVER".Trim()
+          if ([string]::IsNullOrEmpty($UserTargetServer) -or $UserTargetServer -eq 'AUTO') {
+            $ResolvedTargetServer = $AutoServer
+          } else {
+            $ResolvedTargetServer = $UserTargetServer
+            # Safety validation: Ensure custom target group alias matches chosen submodule prefix
+            if ($ResolvedTargetServer -ne 'targetISGroup' -and $ResolvedTargetServer -notmatch "^${SubmodulePrefix}_") {
+              Write-Host "::error::Target server [$ResolvedTargetServer] does not match submodule prefix [$SubmodulePrefix]. Expected: $AutoServer or matching custom alias."
+              exit 1
+            }
+          }
+
+          if ($ResolvedTargetServer -eq 'targetISGroup' -and $SubmoduleName -ne 'B2B' -and $SubmoduleName -ne 'B2C') {
+            Write-Host "::error::targetISGroup is valid only for B2B or B2C."
+            exit 1
+          }
+
+          # --------------------------------------------------------
+          # Resolve and Validate Build Directory
+          # --------------------------------------------------------
+          $BuildProjectDir = "$env:BUILD_ROOT_DIR/$SubmoduleName/$ProjectName"
+          $BuildOutputDir  = "$BuildProjectDir/output"
+          $BuildPath       = "$BuildOutputDir/$BuildToDeploy"
+
+          Write-Host "Submodule Name        : [$SubmoduleName]"
+          Write-Host "Project Directory     : [$BuildProjectDir]"
+          Write-Host "Build Output Dir      : [$BuildOutputDir]"
+          Write-Host "Resolved Target Group : [$ResolvedTargetServer]"
+          Write-Host "Build Path            : [$BuildPath]"
+
+          if (-not (Test-Path -LiteralPath $BuildPath -PathType Container)) {
+            Write-Host "::error::Requested build does not exist at: $BuildPath"
+            Write-Host ""
+            Write-Host "Available builds in [$BuildOutputDir]:"
+            if (Test-Path -LiteralPath $BuildOutputDir -PathType Container) {
+              Get-ChildItem -LiteralPath $BuildOutputDir -Directory -Filter 'build.*' |
+                Sort-Object Name | ForEach-Object { $_.Name }
+            }
+            exit 1
+          }
+
+          # --------------------------------------------------------
+          # Export to GITHUB_ENV
+          # --------------------------------------------------------
+          @(
+            "TARGET_ENVIRONMENT=$env:INPUT_TARGET_ENVIRONMENT"
+            "PROJECT_NAME=$ProjectName"
+            "BUILD_TO_DEPLOY=$BuildToDeploy"
+            "BUILD_SOURCE_DIR=$BuildOutputDir"
+            "BUILD_PATH=$BuildPath"
+            "TARGET_ISGROUP_ALIAS=$ResolvedTargetServer"
+            "IS_CLUSTER=true"
+            "SUBMODULE_NAME=$SubmoduleName"
+            "BUILD_PROJECT_DIR=$BuildProjectDir"
+            "BUILD_OUTPUT_DIR=$BuildOutputDir"
+          ) | Add-Content -Path $env:GITHUB_ENV -Encoding utf8
+
+          Write-Host "Deployment input validation and target group resolution successful."
+
+      # ============================================================
+      # 2. Display Selected Build Contents
+      # ============================================================
+      - name: Verify Existing Build
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "=================================================="
+          Write-Host "Verifying selected ABE build: [$env:BUILD_TO_DEPLOY]"
+          Write-Host "=================================================="
+          Write-Host "Build Path: [$env:BUILD_PATH]"
+          Write-Host ""
+          Write-Host "Build Contents:"
+          $root = (Resolve-Path -LiteralPath $env:BUILD_PATH).Path
+          Get-ChildItem -LiteralPath $root -Recurse -Depth 2 |
+            ForEach-Object { $_.FullName } | Sort-Object
+          Write-Host ""
+          Write-Host "Selected build verified successfully."
+
+      # ============================================================
+      # 3. Verify Java / Ant / Build File Installation
+      # ============================================================
+      - name: Verify Deployment Installation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "=================================================="
+          Write-Host "Verifying deployment installation"
+          Write-Host "=================================================="
+
+          $JavaExecutable = "$env:JAVA_HOME/bin/java.exe"
+          $AntExecutable  = "$env:ANT_HOME/bin/ant.bat"
+          $AntBuildFile   = "$env:CICD_SCRIPTS_HOME/build-and-deploy/run/build.xml"
+
+          if (-not (Test-Path -LiteralPath $JavaExecutable -PathType Leaf)) {
+            Write-Host "::error::Java executable does not exist: $JavaExecutable"
+            exit 1
+          }
+
+          if (-not (Test-Path -LiteralPath $AntExecutable -PathType Leaf)) {
+            Write-Host "::error::Ant executable does not exist: $AntExecutable"
+            exit 1
+          }
+
+          if (-not (Test-Path -LiteralPath $AntBuildFile -PathType Leaf)) {
+            Write-Host "::error::CI/CD Ant build file does not exist: $AntBuildFile"
+            exit 1
+          }
+
+          $env:PATH = "$env:JAVA_HOME/bin;$env:ANT_HOME/bin;$env:PATH"
+
+          # java -version writes to stderr; do not treat that as a terminating error
+          $ErrorActionPreference = 'Continue'
+          & $JavaExecutable -version 2>&1 | ForEach-Object { "$_" }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $AntExecutable -version 2>&1 | ForEach-Object { "$_" }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Host "Deployment installation validation successful."
+
+      # ============================================================
+      # 4. Deploy Selected Existing Build
+      # ============================================================
+      - name: Deploy Existing Build
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host "=================================================="
+          Write-Host "Executing Project Automator + Deployer"
+          Write-Host "=================================================="
+
+          $env:PATH = "$env:JAVA_HOME/bin;$env:ANT_HOME/bin;$env:PATH"
+          $AntBuildFile = "$env:CICD_SCRIPTS_HOME/build-and-deploy/run/build.xml"
+
+          Write-Host "Deployment Parameters:"
+          Write-Host "-----------------------------------------------"
+          Write-Host "Build To Deploy        = [$env:BUILD_TO_DEPLOY]"
+          Write-Host "Build Source Dir       = [$env:BUILD_SOURCE_DIR]"
+          Write-Host "Target Environment     = [$env:TARGET_ENVIRONMENT]"
+          Write-Host "Target IS Group Alias  = [$env:TARGET_ISGROUP_ALIAS]"
+          Write-Host "Is Cluster             = [true]"
+          Write-Host "Project Name           = [$env:PROJECT_NAME]"
+          Write-Host "Submodule              = [$env:SUBMODULE_NAME]"
+          Write-Host "-----------------------------------------------"
+
+          & "$env:ANT_HOME/bin/ant.bat" `
+            "-DSAGHome=$env:SAG_HOME" `
+            "-DSAG_CI_HOME=$env:CICD_SCRIPTS_HOME/build-and-deploy/setup" `
+            "-Daction=Deploy" `
+            "-DbuildToDeploy=$env:BUILD_TO_DEPLOY" `
+            "-DbuildBackupDir=$env:BUILD_SOURCE_DIR" `
+            "-DtargetISGroupAlias=$env:TARGET_ISGROUP_ALIAS" `
+            "-DisCluster=true" `
+            "-DprojectName=$env:PROJECT_NAME" `
+            -f "$AntBuildFile" `
+            deploy
+          $AntExitCode = $LASTEXITCODE
+
+          if ($AntExitCode -eq 0) {
+            Write-Host "=================================================="
+            Write-Host "DEPLOYMENT COMPLETED SUCCESSFULLY"
+            Write-Host "=================================================="
+            exit 0
+          }
+
+          Write-Host "::error::Deployment failed with exit code [$AntExitCode]."
+
+          # Extract diagnostics report if present
+          Write-Host "::group::Deployer Failure Diagnostics"
+          $ProjectsDir = "$env:SAG_HOME/IntegrationServer/instances/default/packages/WmDeployer/pub/projects"
+          $LatestAuditReport = $null
+          if (Test-Path -LiteralPath $ProjectsDir) {
+            $LatestAuditReport = Get-ChildItem -LiteralPath $ProjectsDir -Recurse -File -Filter '*auditReport*.xml' -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          }
+          if ($LatestAuditReport) {
+            Write-Host "Found Audit Report: [$($LatestAuditReport.FullName)]"
+            Write-Host "--------------------------------------------------------"
+            $hits = Select-String -Path $LatestAuditReport.FullName -Pattern '<status>|<message>|<error>|<statusDescription>'
+            if ($hits) { $hits | ForEach-Object { "$($_.LineNumber):$($_.Line)" } }
+            else { Get-Content -LiteralPath $LatestAuditReport.FullName }
+            Write-Host "--------------------------------------------------------"
+          }
+          Write-Host "::endgroup::"
+
+          exit $AntExitCode
+
+      # ============================================================
+      # 5. Verify Generated Deployer Specification
+      # ============================================================
+      - name: Verify Generated Deployer Specification
+        if: ${{ success() }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "=================================================="
+          Write-Host "Verifying generated Deployer specification"
+          Write-Host "=================================================="
+
+          $SpecFile = "$env:CICD_SCRIPTS_HOME/build-and-deploy/run/ProjectAutomator/$($env:PROJECT_NAME)DeploymentSpec.xml"
+
+          if (-not (Test-Path -LiteralPath $SpecFile -PathType Leaf)) {
+            Write-Host "::error::Deployer specification was not found: $SpecFile"
+            exit 1
+          }
+
+          $Alias   = [regex]::Escape($env:TARGET_ISGROUP_ALIAS)
+          $Pattern = "<group\s+type=`"IS`">\s*$Alias\s*</group>"
+          $Content = Get-Content -LiteralPath $SpecFile -Raw
+          if ($Content -notmatch $Pattern) {
+            Write-Host "::error::Specification missing IS Target Group mapping: [$env:TARGET_ISGROUP_ALIAS]"
+            exit 1
+          }
+
+          Write-Host "Deployer specification verified for group [$env:TARGET_ISGROUP_ALIAS]."
+
+      # ============================================================
+      # 6. Publish Job Summary Table
+      # ============================================================
+      - name: Generate Run Summary
+        if: always()
+        shell: powershell
+        run: |
+          function Val($v) { if ([string]::IsNullOrEmpty($v)) { 'N/A' } else { $v } }
+
+          $lines = @(
+            '## webMethods Deploy Execution Summary'
+            ''
+            '| Parameter | Value |'
+            '|---|---|'
+            ('| **Project Name** | `{0}` |' -f (Val $env:PROJECT_NAME))
+            ('| **Submodule** | `{0}` |' -f (Val $env:SUBMODULE_NAME))
+            ('| **Environment** | `{0}` |' -f (Val $env:TARGET_ENVIRONMENT))
+            ('| **Build Deployed** | `{0}` |' -f (Val $env:BUILD_TO_DEPLOY))
+            ('| **Target IS Group Alias** | `{0}` |' -f (Val $env:TARGET_ISGROUP_ALIAS))
+            '| **Target Type** | `IS Group (Clustered)` |'
+          )
+          $lines | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
