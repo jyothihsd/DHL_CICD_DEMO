@@ -1,4 +1,4 @@
-ic dname: WebMethodsDemoCICD
+name: WebMethodsDemoCICD
 
 # Demo pipeline for a local webMethods DEV/TEST install.
 # Actions: Build | Build and Deploy | Deploy Existing Build | Rollback
