@@ -2,7 +2,7 @@ name: WebMethodsDemoCICD
 
 # Demo pipeline for a local webMethods DEV/TEST install.
 # Actions: Build | Build and Deploy | Deploy Existing Build | Rollback
-# Scope:   ALL packages or SELECTIVE packages (packages live at the repo root)
+# Scope:   ALL packages or SELECTIVE packages (packages live in is/packages of the repo)
 
 on:
   workflow_dispatch:
@@ -92,6 +92,7 @@ jobs:
       INPUT_PACKAGES: ${{ inputs.packageName }}
       INPUT_BUILD: ${{ inputs.buildName }}
       INPUT_SERVER: ${{ inputs.targetServer }}
+      PACKAGES_DIR: is/packages
 
     steps:
       # ============================================================
@@ -124,6 +125,8 @@ jobs:
               $probe = Split-Path -Path $p -Parent
               while ($probe -and -not (Test-Path -LiteralPath $probe)) { $probe = Split-Path -Path $probe -Parent }
               Write-Host "Deepest folder visible to this account: [$probe]"
+              Write-Host "Contents visible in that folder:"
+              Get-ChildItem -LiteralPath $probe -Force -ErrorAction SilentlyContinue | ForEach-Object { "  $($_.Mode)  $($_.Name)" }
               Fail "Required file not found (missing or no access for runner account): $p"
             }
           }
@@ -198,13 +201,14 @@ jobs:
           $ErrorActionPreference = 'Stop'
           function Fail($m) { Write-Host "::error::$m"; exit 1 }
 
-          $src = $env:GITHUB_WORKSPACE
+          $src = Join-Path $env:GITHUB_WORKSPACE $env:PACKAGES_DIR
+          if (-not (Test-Path -LiteralPath $src -PathType Container)) { Fail "Packages folder not found in repository: [$env:PACKAGES_DIR]" }
           $dst = $env:ABE_SOURCE_DIR
           if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
 
           if ($env:INPUT_SCOPE -eq 'ALL') {
-            $pkgs = @(Get-ChildItem -LiteralPath $src -Directory | Where-Object { $_.Name -notin '.git', '.github' })
+            $pkgs = @(Get-ChildItem -LiteralPath $src -Directory)
           } else {
             $pkgs = @()
             foreach ($raw in $env:INPUT_PACKAGES.Split(',')) {
@@ -212,7 +216,7 @@ jobs:
               if (-not $name) { continue }
               if ($name -match '[/\\:]' -or $name.Contains('..')) { Fail "Invalid package name: [$name]" }
               $path = Join-Path $src $name
-              if (-not (Test-Path -LiteralPath $path -PathType Container)) { Fail "Package [$name] not found in repository root." }
+              if (-not (Test-Path -LiteralPath $path -PathType Container)) { Fail "Package [$name] not found in [$env:PACKAGES_DIR]." }
               $pkgs += Get-Item -LiteralPath $path
             }
           }
