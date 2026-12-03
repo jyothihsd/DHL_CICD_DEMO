@@ -1,0 +1,388 @@
+ic dname: WebMethodsDemoCICD
+
+# Demo pipeline for a local webMethods DEV/TEST install.
+# Actions: Build | Build and Deploy | Deploy Existing Build | Rollback
+# Scope:   ALL packages or SELECTIVE packages (packages live at the repo root)
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "CI/CD action"
+        required: true
+        type: choice
+        options:
+          - "Build"
+          - "Build and Deploy"
+          - "Deploy Existing Build"
+          - "Rollback"
+        default: "Build and Deploy"
+
+      targetEnvironment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - "DEV"
+          - "TEST"
+        default: "DEV"
+
+      projectName:
+        description: "ABE/CI-CD project name"
+        required: true
+        type: string
+
+      deploymentScope:
+        description: "Package scope (used by Build actions)"
+        required: true
+        type: choice
+        options:
+          - "ALL"
+          - "SELECTIVE"
+        default: "ALL"
+
+      packageName:
+        description: "Package name(s) for SELECTIVE scope, comma-separated"
+        required: false
+        type: string
+        default: ""
+
+      buildName:
+        description: "Existing build, e.g. build.10.15.131 (required for Deploy Existing Build; optional for Rollback - blank = previous successful build)"
+        required: false
+        type: string
+        default: ""
+
+      targetServer:
+        description: "Target IS Group Alias (AUTO = <env>_group, e.g. dev_group)"
+        required: true
+        type: string
+        default: "AUTO"
+
+permissions:
+  contents: read
+
+jobs:
+  WebMethodsDemoCICD:
+    runs-on: [self-hosted, Windows]
+
+    concurrency:
+      group: webmethods-${{ inputs.targetEnvironment }}-${{ inputs.projectName }}
+      cancel-in-progress: false
+
+    env:
+      CICD_HOME: C:/ibm-devops/is/cicd
+      CICD_SCRIPTS_HOME: C:/ibm-devops/is/scripts
+      SAG_BUILD_HOME: C:/SoftwareAG11_ABE/WebMethods1015
+      SAG_HOME: C:/SoftwareAG11_ABE
+      ANT_HOME: C:/SoftwareAG11_ABE/common/lib/ant
+      JAVA_HOME: C:/SoftwareAG11_ABE/jvm/jvm
+      ANT_BUILD_FILE: C:/ibm-devops/is/scripts/build-and-deploy/run/build.xml
+      SAG_CI_HOME: C:/ibm-devops/is/scripts/build-and-deploy/setup
+
+      BUILD_ROOT_DIR: C:/ibm-devops/is/process/Build
+      ABE_SOURCE_DIR: C:/ibm-devops/is/process/Build/ABE_Source
+      DEPLOYMENT_STATE_ROOT: C:/ibm-devops/is/process/DeploymentState
+
+      # Inputs mapped to env vars (prevents script injection)
+      INPUT_ACTION: ${{ inputs.action }}
+      INPUT_ENV: ${{ inputs.targetEnvironment }}
+      INPUT_PROJECT: ${{ inputs.projectName }}
+      INPUT_SCOPE: ${{ inputs.deploymentScope }}
+      INPUT_PACKAGES: ${{ inputs.packageName }}
+      INPUT_BUILD: ${{ inputs.buildName }}
+      INPUT_SERVER: ${{ inputs.targetServer }}
+
+    steps:
+      # ============================================================
+      # 1. Validate inputs, verify tools, resolve group / builds
+      # ============================================================
+      - name: Validate & Resolve
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Fail($m) { Write-Host "::error::$m"; exit 1 }
+          function Bad($s)  { return ($s -match '[/\\:]' -or $s.Contains('..')) }
+
+          $action  = $env:INPUT_ACTION
+          $project = "$env:INPUT_PROJECT".Trim()
+          $buildIn = "$env:INPUT_BUILD".Trim()
+          $isBuild = $action -in 'Build', 'Build and Deploy'
+
+          if (-not $project -or (Bad $project)) { Fail "Invalid or missing project name: [$env:INPUT_PROJECT]" }
+          if ($buildIn -and (Bad $buildIn))     { Fail "Invalid build name: [$buildIn]" }
+          if ($isBuild -and $env:INPUT_SCOPE -eq 'SELECTIVE' -and -not "$env:INPUT_PACKAGES".Trim()) {
+            Fail "Package name(s) are required when scope is SELECTIVE."
+          }
+          if ($action -eq 'Deploy Existing Build' -and -not $buildIn) { Fail "buildName is required for Deploy Existing Build." }
+
+          # Tool / script verification
+          foreach ($p in "$env:JAVA_HOME/bin/java.exe", "$env:ANT_HOME/bin/ant.bat", $env:ANT_BUILD_FILE) {
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Fail "Required file not found: $p" }
+          }
+          if (-not (Test-Path -LiteralPath $env:SAG_CI_HOME -PathType Container)) { Fail "SAG_CI_HOME not found: $env:SAG_CI_HOME" }
+          $bin = @(("$env:JAVA_HOME/bin" -replace '/', '\'), ("$env:ANT_HOME/bin" -replace '/', '\'))
+          [IO.File]::AppendAllText($env:GITHUB_PATH, (($bin -join "`n") + "`n"))
+
+          # Target IS group: AUTO -> <env>_group
+          $server = "$env:INPUT_SERVER".Trim()
+          if (-not $server -or $server -eq 'AUTO') { $server = "$($env:INPUT_ENV.ToLower())_group" }
+
+          # Project folders
+          $projectDir = "$env:BUILD_ROOT_DIR/$project"
+          $outputDir  = "$projectDir/output"
+          $backupDir  = "$projectDir/backupBuilds"
+          $stateDir   = "$env:DEPLOYMENT_STATE_ROOT/$project"
+          New-Item -ItemType Directory -Force -Path $outputDir, $backupDir, $stateDir | Out-Null
+
+          # Deployment state (last / previous successful build)
+          $stateFile = "$stateDir/$env:INPUT_ENV.json"
+          $last = ''; $prev = ''
+          if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
+            $st = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+            $last = "$($st.lastSuccessfulBuild)"; $prev = "$($st.previousSuccessfulBuild)"
+          }
+
+          # Build to deploy for non-build actions
+          $deployBuild = ''
+          if ($action -eq 'Deploy Existing Build') { $deployBuild = $buildIn }
+          if ($action -eq 'Rollback') {
+            $deployBuild = if ($buildIn) { $buildIn } else { $prev }
+            if (-not $deployBuild) { Fail "No previous successful build recorded for [$project/$env:INPUT_ENV]. Provide buildName." }
+          }
+          if ($deployBuild -and -not (Test-Path -LiteralPath "$outputDir/$deployBuild" -PathType Container)) {
+            Write-Host "Available builds in [$outputDir]:"
+            Get-ChildItem -LiteralPath $outputDir -Directory -Filter 'build.*' | ForEach-Object { $_.Name }
+            Fail "Build [$deployBuild] not found in [$outputDir]."
+          }
+
+          [IO.File]::AppendAllText($env:GITHUB_ENV, (@(
+            "PROJECT_NAME=$project"
+            "TARGET_SERVER=$server"
+            "BUILD_OUTPUT_DIR=$outputDir"
+            "BUILD_BACKUP_DIR=$backupDir"
+            "STATE_FILE=$stateFile"
+            "LAST_BUILD=$last"
+            "PREV_BUILD=$prev"
+            "DEPLOY_BUILD=$deployBuild"
+          ) -join "`n") + "`n")
+
+          Write-Host "Action: [$action]  Project: [$project]  Env: [$env:INPUT_ENV]  IS Group: [$server]"
+          Write-Host "Last successful: [$last]  Previous: [$prev]  Build to deploy: [$deployBuild]"
+
+
+      # ============================================================
+      # 2. Checkout repository (Build actions only)
+      # ============================================================
+      - name: Checkout Repository
+        if: ${{ inputs.action == 'Build' || inputs.action == 'Build and Deploy' }}
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          clean: true
+
+      # ============================================================
+      # 3. Stage packages: ALL or SELECTIVE (Build actions only)
+      # ============================================================
+      - name: Prepare Build Source
+        if: ${{ inputs.action == 'Build' || inputs.action == 'Build and Deploy' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Fail($m) { Write-Host "::error::$m"; exit 1 }
+
+          $src = $env:GITHUB_WORKSPACE
+          $dst = $env:ABE_SOURCE_DIR
+          if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+
+          if ($env:INPUT_SCOPE -eq 'ALL') {
+            $pkgs = @(Get-ChildItem -LiteralPath $src -Directory | Where-Object { $_.Name -notin '.git', '.github' })
+          } else {
+            $pkgs = @()
+            foreach ($raw in $env:INPUT_PACKAGES.Split(',')) {
+              $name = $raw.Trim()
+              if (-not $name) { continue }
+              if ($name -match '[/\\:]' -or $name.Contains('..')) { Fail "Invalid package name: [$name]" }
+              $path = Join-Path $src $name
+              if (-not (Test-Path -LiteralPath $path -PathType Container)) { Fail "Package [$name] not found in repository root." }
+              $pkgs += Get-Item -LiteralPath $path
+            }
+          }
+          if ($pkgs.Count -eq 0) { Fail "No packages found to stage." }
+
+          foreach ($p in $pkgs) {
+            Copy-Item -LiteralPath $p.FullName -Destination (Join-Path $dst $p.Name) -Recurse -Force
+            Write-Host "Staged package [$($p.Name)]"
+          }
+          Write-Host "Staged $($pkgs.Count) package(s) [$env:INPUT_SCOPE] into [$dst]"
+
+      # ============================================================
+      # 4. Build with ABE (Build actions only)
+      # ============================================================
+      - name: Build with ABE
+        if: ${{ inputs.action == 'Build' || inputs.action == 'Build and Deploy' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+
+          # Suppress build-time adapter connection errors in ABE's forked JVM
+          $env:_JAVA_OPTIONS = '-Dcom.wm.artconnection.passman.ignore=true -Dcom.wm.art.impl.connection.ConnectionManager.disableStartup=true'
+          $env:JAVA_TOOL_OPTIONS = $env:_JAVA_OPTIONS
+
+          function Get-Builds {
+            Get-ChildItem -LiteralPath $env:BUILD_BACKUP_DIR -Directory -Filter 'build.*' -ErrorAction SilentlyContinue
+          }
+          $before = @(Get-Builds | ForEach-Object { $_.Name })
+
+          $antArgs = @(
+            "-DSAGHome=$env:SAG_HOME"
+            "-DSAG_CI_HOME=$env:SAG_CI_HOME"
+            "-Dbuild.source.dir=$env:ABE_SOURCE_DIR"
+            "-DtargetEnv=$env:INPUT_ENV"
+            "-DprojectName=$env:PROJECT_NAME"
+            "-DbuildOutputDir=$env:BUILD_OUTPUT_DIR"
+            "-DbuildBackupDir=$env:BUILD_BACKUP_DIR"
+            '-f', $env:ANT_BUILD_FILE
+            'build'
+          )
+          & "$env:ANT_HOME/bin/ant.bat" @antArgs | Out-Host
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::ABE build failed with exit code [$LASTEXITCODE]."
+            exit $LASTEXITCODE
+          }
+
+          # Identify the build produced by this run (fallback: newest build folder)
+          $gen = Get-Builds | Where-Object { $_.Name -notin $before } | Sort-Object LastWriteTime | Select-Object -Last 1
+          if (-not $gen) { $gen = Get-Builds | Sort-Object LastWriteTime | Select-Object -Last 1 }
+          if (-not $gen) {
+            Write-Host "::error::ABE build finished but no build.* directory was produced."
+            exit 1
+          }
+
+          $genBuild = $gen.Name
+          $genPath  = "$env:BUILD_OUTPUT_DIR/$genBuild"
+          New-Item -ItemType Directory -Force -Path $genPath | Out-Null
+          Copy-Item -Path "$env:BUILD_BACKUP_DIR/$genBuild/*" -Destination $genPath -Recurse -Force
+
+          foreach ($f in '_compositeIndex', '_index') {
+            if (Test-Path -LiteralPath "$env:BUILD_OUTPUT_DIR/$f" -PathType Leaf) {
+              Copy-Item -LiteralPath "$env:BUILD_OUTPUT_DIR/$f" -Destination $genPath -Force
+            }
+          }
+
+          Write-Host "Build [$genBuild] created at [$genPath]"
+          Get-ChildItem -LiteralPath $genPath | ForEach-Object { "  $($_.Name)" }
+
+          # Build and Deploy deploys the new build
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "GENERATED_BUILD=$genBuild`n")
+          if ($env:INPUT_ACTION -eq 'Build and Deploy') {
+            [IO.File]::AppendAllText($env:GITHUB_ENV, "DEPLOY_BUILD=$genBuild`n")
+          }
+
+      # ============================================================
+      # 5. Deploy / Rollback (auto-rollback on failed deploy)
+      # ============================================================
+      - name: Deploy
+        if: ${{ inputs.action != 'Build' }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+
+          function Invoke-Deploy([string]$build) {
+            $antArgs = @(
+              "-DSAGHome=$env:SAG_HOME"
+              "-DSAG_CI_HOME=$env:SAG_CI_HOME"
+              '-Daction=Deploy'
+              "-DSOURCE_DIR=$env:ABE_SOURCE_DIR"
+              "-DtargetEnv=$env:INPUT_ENV"
+              "-DtargetISGroupAlias=$env:TARGET_SERVER"
+              '-DisCluster=true'
+              "-DbuildNumber=$build"
+              "-DbuildToDeploy=$build"
+              "-DbuildOutputDir=$env:BUILD_OUTPUT_DIR"
+              "-DbuildBackupDir=$env:BUILD_BACKUP_DIR"
+              "-DprojectName=$env:PROJECT_NAME"
+              '-f', $env:ANT_BUILD_FILE
+              'deploy'
+            )
+            & "$env:ANT_HOME/bin/ant.bat" @antArgs | Out-Host
+            return $LASTEXITCODE
+          }
+
+          Write-Host "Deploying build [$env:DEPLOY_BUILD] to IS Group [$env:TARGET_SERVER] ($env:INPUT_ENV)"
+          $rc = Invoke-Deploy $env:DEPLOY_BUILD
+
+          if ($rc -eq 0) {
+            # Record state. A Rollback does not change which build is "last good".
+            $last = $env:LAST_BUILD; $prev = $env:PREV_BUILD
+            if ($env:INPUT_ACTION -eq 'Rollback') {
+              $last = $env:DEPLOY_BUILD
+            } elseif ($env:DEPLOY_BUILD -ne $last) {
+              $prev = $last; $last = $env:DEPLOY_BUILD
+            }
+            [ordered]@{
+              environment             = $env:INPUT_ENV
+              projectName             = $env:PROJECT_NAME
+              targetServer            = $env:TARGET_SERVER
+              lastSuccessfulBuild     = $last
+              previousSuccessfulBuild = $prev
+              deploymentTimestamp     = (Get-Date -Format o)
+            } | ConvertTo-Json | Set-Content -LiteralPath $env:STATE_FILE -Encoding UTF8
+            Write-Host "Deployment succeeded for [$env:DEPLOY_BUILD]."
+            exit 0
+          }
+
+          Write-Host "::error::Deployment failed with exit code [$rc]."
+
+          # Deployer audit diagnostics
+          Write-Host "::group::Deployer Failure Diagnostics"
+          $projectsDir = "$env:SAG_HOME/IntegrationServer/instances/default/packages/WmDeployer/pub/projects"
+          $report = $null
+          if (Test-Path -LiteralPath $projectsDir) {
+            $report = Get-ChildItem -LiteralPath $projectsDir -Recurse -File -Filter '*auditReport*.xml' -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          }
+          if ($report) {
+            Write-Host "Audit report: [$($report.FullName)]"
+            $hits = Select-String -LiteralPath $report.FullName -Pattern '<status>|<message>|<error>|<statusDescription>'
+            if ($hits) { $hits | ForEach-Object { "$($_.LineNumber):$($_.Line)" } } else { Get-Content -LiteralPath $report.FullName }
+          } else {
+            Write-Host "No auditReport.xml found."
+          }
+          Write-Host "::endgroup::"
+
+          # Automatic rollback (not when the failed action was itself a rollback)
+          if ($env:INPUT_ACTION -eq 'Rollback') { Write-Host "::error::Rollback deployment failed."; exit 1 }
+          if (-not $env:LAST_BUILD) { Write-Host "::error::No previous successful build recorded. Auto-rollback skipped."; exit 1 }
+
+          Write-Host "::group::Automatic Rollback"
+          Write-Host "Rolling back to [$env:LAST_BUILD]..."
+          $rrc = Invoke-Deploy $env:LAST_BUILD
+          if ($rrc -eq 0) { Write-Host "::warning::Environment rolled back to [$env:LAST_BUILD]." }
+          else { Write-Host "::error::CRITICAL: Rollback to [$env:LAST_BUILD] also failed." }
+          Write-Host "::endgroup::"
+          exit 1
+
+      # ============================================================
+      # 6. Job summary
+      # ============================================================
+      - name: Run Summary
+        if: always()
+        shell: powershell
+        run: |
+          function Val($v) { if ([string]::IsNullOrEmpty($v)) { 'N/A' } else { $v } }
+          @(
+            '## webMethods Demo CI/CD Summary'
+            ''
+            '| Parameter | Value |'
+            '|---|---|'
+            ('| **Action** | `{0}` |' -f $env:INPUT_ACTION)
+            ('| **Project** | `{0}` |' -f (Val $env:PROJECT_NAME))
+            ('| **Environment** | `{0}` |' -f $env:INPUT_ENV)
+            ('| **IS Group** | `{0}` |' -f (Val $env:TARGET_SERVER))
+            ('| **Scope** | `{0}` |' -f $env:INPUT_SCOPE)
+            ('| **Generated Build** | `{0}` |' -f (Val $env:GENERATED_BUILD))
+            ('| **Deployed Build** | `{0}` |' -f (Val $env:DEPLOY_BUILD))
+            ('| **Rollback Target** | `{0}` |' -f (Val $env:LAST_BUILD))
+          ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
