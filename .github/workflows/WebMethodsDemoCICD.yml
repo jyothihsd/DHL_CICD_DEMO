@@ -506,10 +506,35 @@ jobs:
           $headline = ($parts -join '; ')
           $headline = $headline.Substring(0, 1).ToUpper() + $headline.Substring(1) + '.'
 
+          $resText = switch ($result) {
+            'success'            { 'Succeeded' }
+            'rolled-back'        { "Failed - rolled back to $($env:ROLLED_BACK_TO)" }
+            'rollback-failed'    { 'Failed - rollback ALSO FAILED, manual action required' }
+            'failed-no-rollback' { 'Failed - no previous build to roll back to' }
+            'failed'             { 'Failed' }
+            default              { 'Not executed' }
+          }
+
+          # Consolidated overview: one row per stage
+          $rows = @(
+            [pscustomobject]@{ Stage = 'Validate';  Result = (Res $env:OUT_VALIDATE); Details = "Action: $action; Project: $(Val $env:PROJECT_NAME); Env: $(Val $env:INPUT_ENV)"; Location = "$env:CICD_HOME" }
+            [pscustomobject]@{ Stage = 'Checkout';  Result = (Res $env:OUT_CHECKOUT); Details = "Branch: $env:GITHUB_REF_NAME @ $sha"; Location = "$env:GITHUB_REPOSITORY" }
+            [pscustomobject]@{ Stage = 'Prepare';   Result = (Res $env:OUT_PREPARE);  Details = "Scope: $(Val $env:INPUT_SCOPE); Packages: $(Val $env:STAGED_PACKAGES)"; Location = "$env:ABE_SOURCE_DIR/packages" }
+            [pscustomobject]@{ Stage = 'Build';     Result = (Res $env:OUT_BUILD);    Details = "Build: $(Val $build)"; Location = $(if ($build) { "$env:BUILD_OUTPUT_DIR/$build" } else { 'N/A' }) }
+            [pscustomobject]@{ Stage = 'Deploy';    Result = $(if ($env:OUT_DEPLOY -eq 'skipped') { 'Skipped' } else { $resText }); Details = "Build: $(Val $deployed); Group: $(Val $env:TARGET_SERVER); IS: $isTarget"; Location = $(if ($deployed) { "$env:BUILD_BACKUP_DIR/$deployed" } else { 'N/A' }) }
+            [pscustomobject]@{ Stage = 'State';     Result = $(if ($active) { 'Updated' } else { 'N/A' }); Details = "Active: $(Val $active); Previous: $(Val $prevb)"; Location = "$env:STATE_FILE" }
+          )
+
           $L = New-Object System.Collections.Generic.List[string]
           $L.Add("## webMethods CI/CD Summary - $status")
           $L.Add('')
           $L.Add($headline)
+          $L.Add('')
+          $L.Add('### Overview')
+          $L.Add('| Stage | Result | Details | Location |'); $L.Add('|---|---|---|---|')
+          foreach ($r in $rows) {
+            $L.Add(('| **{0}** | {1} | {2} | `{3}` |' -f $r.Stage, $r.Result, ($r.Details -replace '\|', '/'), (Val $r.Location)))
+          }
           $L.Add('')
 
           $L.Add('### Run')
@@ -557,14 +582,6 @@ jobs:
           }
 
           if ($isDeploy) {
-            $resText = switch ($result) {
-              'success'            { 'Succeeded' }
-              'rolled-back'        { "Failed - rolled back to $($env:ROLLED_BACK_TO)" }
-              'rollback-failed'    { 'Failed - rollback ALSO FAILED, manual action required' }
-              'failed-no-rollback' { 'Failed - no previous build to roll back to' }
-              'failed'             { 'Failed' }
-              default              { 'Not executed' }
-            }
             $spec = "$env:CICD_SCRIPTS_HOME/build-and-deploy/run/ProjectAutomator/$($env:PROJECT_NAME)DeploymentSpec.xml"
             $L.Add('### Deployment')
             $L.Add('| Item | Value |'); $L.Add('|---|---|')
@@ -621,5 +638,11 @@ jobs:
           }
 
           $L | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+          # Log output: plain-text table first, then the full detail
+          Write-Host "webMethods CI/CD Summary - $status"
+          Write-Host $headline
+          Write-Host (($rows | Format-Table Stage, Result, Details, Location -Wrap -AutoSize | Out-String -Width 200).TrimEnd())
+          Write-Host ''
           $L | ForEach-Object { Write-Host $_ }
           exit 0
