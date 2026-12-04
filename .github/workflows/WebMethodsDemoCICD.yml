@@ -72,17 +72,18 @@ jobs:
 
     env:
       CICD_HOME: C:/ibm-devops/is/cicd
-      CICD_SCRIPTS_HOME: C:/ibm-devops/is/scripts
+      CICD_SCRIPTS_HOME: C:/ibm-devops/is/cicd/scripts
       SAG_BUILD_HOME: C:/SoftwareAG11_ABE/WebMethods1015
       SAG_HOME: C:/SoftwareAG11_ABE
       ANT_HOME: C:/SoftwareAG11_ABE/common/lib/ant
       JAVA_HOME: C:/SoftwareAG11_ABE/jvm/jvm
-      ANT_BUILD_FILE: C:/ibm-devops/is/scripts/build-and-deploy/run/build.xml
-      SAG_CI_HOME: C:/ibm-devops/is/scripts/build-and-deploy/setup
+      ANT_BUILD_FILE: C:/ibm-devops/is/cicd/scripts/build-and-deploy/run/build.xml
+      SAG_CI_HOME: C:/ibm-devops/is/cicd/scripts/build-and-deploy/setup
+      ABE_PROPERTIES_FILE: C:/ibm-devops/is/cicd/config/abe-project.properties
 
-      BUILD_ROOT_DIR: C:/ibm-devops/is/process/Build
-      ABE_SOURCE_DIR: C:/ibm-devops/is/process/Build/ABE_Source
-      DEPLOYMENT_STATE_ROOT: C:/ibm-devops/is/process/DeploymentState
+      BUILD_ROOT_DIR: C:/ibm-devops/is/cicd/process/Build
+      ABE_SOURCE_DIR: C:/ibm-devops/is/cicd/process/Build/ABE_Source
+      DEPLOYMENT_STATE_ROOT: C:/ibm-devops/is/cicd/process/DeploymentState
 
       # Inputs mapped to env vars (prevents script injection)
       INPUT_ACTION: ${{ inputs.action }}
@@ -93,6 +94,12 @@ jobs:
       INPUT_BUILD: ${{ inputs.buildName }}
       INPUT_SERVER: ${{ inputs.targetServer }}
       PACKAGES_DIR: is/packages
+
+      # Local demo uses a single standalone IS (localhost, see config/build-deploy.properties).
+      # Set to "true" only if clusterNode1/2 values are filled in there.
+      IS_CLUSTER: "false"
+      CHECKOUT_DIR: C:/ibm-devops/is/cicd/process/GitCheckout/Checkout
+      DEPLOYER_REPORT_DIR: C:/ibm-devops/is/cicd/process/Build/build-reports
 
     steps:
       # ============================================================
@@ -130,7 +137,9 @@ jobs:
               Fail "Required file not found (missing or no access for runner account): $p"
             }
           }
-          if (-not (Test-Path -LiteralPath $env:SAG_CI_HOME -PathType Container)) { Fail "SAG_CI_HOME not found: $env:SAG_CI_HOME" }
+          foreach ($p in "$env:SAG_CI_HOME/build.xml", $env:ABE_PROPERTIES_FILE) {
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Fail "CI/CD script set is incomplete. Missing: $p" }
+          }
           $bin = @(("$env:JAVA_HOME/bin" -replace '/', '\'), ("$env:ANT_HOME/bin" -replace '/', '\'))
           [IO.File]::AppendAllText($env:GITHUB_PATH, (($bin -join "`n") + "`n"))
 
@@ -201,11 +210,22 @@ jobs:
           $ErrorActionPreference = 'Stop'
           function Fail($m) { Write-Host "::error::$m"; exit 1 }
 
+          Write-Host "Workflow ref: [$env:GITHUB_REF]  SHA: [$env:GITHUB_SHA]"
+          Write-Host "Workspace: [$env:GITHUB_WORKSPACE]"
+          Write-Host "Workspace contents:"
+          Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -Force | ForEach-Object { "  $($_.Mode)  $($_.Name)" }
+
           $src = Join-Path $env:GITHUB_WORKSPACE $env:PACKAGES_DIR
-          if (-not (Test-Path -LiteralPath $src -PathType Container)) { Fail "Packages folder not found in repository: [$env:PACKAGES_DIR]" }
+          if (-not (Test-Path -LiteralPath $src -PathType Container)) {
+            Fail "Packages folder not found in checkout: [$env:PACKAGES_DIR]. Check the branch you ran the workflow from."
+          }
+          Write-Host "Packages available in [$env:PACKAGES_DIR]:"
+          Get-ChildItem -LiteralPath $src -Directory | ForEach-Object { "  $($_.Name)" }
           $dst = $env:ABE_SOURCE_DIR
           if (Test-Path -LiteralPath $dst) { Remove-Item -LiteralPath $dst -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          $pkgDst = Join-Path $dst 'packages'
+          New-Item -ItemType Directory -Force -Path $pkgDst | Out-Null
 
           if ($env:INPUT_SCOPE -eq 'ALL') {
             $pkgs = @(Get-ChildItem -LiteralPath $src -Directory)
@@ -223,7 +243,7 @@ jobs:
           if ($pkgs.Count -eq 0) { Fail "No packages found to stage." }
 
           foreach ($p in $pkgs) {
-            Copy-Item -LiteralPath $p.FullName -Destination (Join-Path $dst $p.Name) -Recurse -Force
+            Copy-Item -LiteralPath $p.FullName -Destination (Join-Path $pkgDst $p.Name) -Recurse -Force
             Write-Host "Staged package [$($p.Name)]"
           }
           Write-Host "Staged $($pkgs.Count) package(s) [$env:INPUT_SCOPE] into [$dst]"
@@ -249,7 +269,9 @@ jobs:
           $antArgs = @(
             "-DSAGHome=$env:SAG_HOME"
             "-DSAG_CI_HOME=$env:SAG_CI_HOME"
-            "-Dbuild.source.dir=$env:ABE_SOURCE_DIR"
+            "-DbuildSourceRoot=$env:ABE_SOURCE_DIR"
+            "-DSOURCE_DIR=$env:ABE_SOURCE_DIR"
+            "-DCHECKOUT_DIR=$env:CHECKOUT_DIR"
             "-DtargetEnv=$env:INPUT_ENV"
             "-DprojectName=$env:PROJECT_NAME"
             "-DbuildOutputDir=$env:BUILD_OUTPUT_DIR"
@@ -306,9 +328,11 @@ jobs:
               "-DSAG_CI_HOME=$env:SAG_CI_HOME"
               '-Daction=Deploy'
               "-DSOURCE_DIR=$env:ABE_SOURCE_DIR"
+              "-DCHECKOUT_DIR=$env:CHECKOUT_DIR"
+              "-DdeployerReportPath=$env:DEPLOYER_REPORT_DIR"
               "-DtargetEnv=$env:INPUT_ENV"
               "-DtargetISGroupAlias=$env:TARGET_SERVER"
-              '-DisCluster=true'
+              "-DisCluster=$env:IS_CLUSTER"
               "-DbuildNumber=$build"
               "-DbuildToDeploy=$build"
               "-DbuildOutputDir=$env:BUILD_OUTPUT_DIR"
