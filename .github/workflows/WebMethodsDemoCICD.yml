@@ -106,6 +106,7 @@ jobs:
       # 1. Validate inputs, verify tools, resolve group / builds
       # ============================================================
       - name: Validate & Resolve
+        id: validate
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -185,6 +186,7 @@ jobs:
             "LAST_BUILD=$last"
             "PREV_BUILD=$prev"
             "DEPLOY_BUILD=$deployBuild"
+            "JOB_START=$([DateTime]::UtcNow.ToString('o'))"
           ) -join "`n") + "`n")
 
           Write-Host "Action: [$action]  Project: [$project]  Env: [$env:INPUT_ENV]  IS Group: [$server]"
@@ -195,6 +197,7 @@ jobs:
       # 2. Checkout repository (Build actions only)
       # ============================================================
       - name: Checkout Repository
+        id: checkout
         if: ${{ inputs.action == 'Build' || inputs.action == 'Build and Deploy' }}
         uses: actions/checkout@v4
         with:
@@ -205,6 +208,7 @@ jobs:
       # 3. Stage packages: ALL or SELECTIVE (Build actions only)
       # ============================================================
       - name: Prepare Build Source
+        id: prepare
         if: ${{ inputs.action == 'Build' || inputs.action == 'Build and Deploy' }}
         shell: powershell
         run: |
@@ -248,11 +252,13 @@ jobs:
             Write-Host "Staged package [$($p.Name)]"
           }
           Write-Host "Staged $($pkgs.Count) package(s) [$env:INPUT_SCOPE] into [$dst]"
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "STAGED_COUNT=$($pkgs.Count)`nSTAGED_PACKAGES=$(($pkgs | ForEach-Object { $_.Name }) -join ', ')`n")
 
       # ============================================================
       # 4. Build with ABE (Build actions only)
       # ============================================================
       - name: Build with ABE
+        id: build
         if: ${{ inputs.action == 'Build' || inputs.action == 'Build and Deploy' }}
         shell: powershell
         run: |
@@ -318,6 +324,7 @@ jobs:
       # 5. Deploy / Rollback (auto-rollback on failed deploy)
       # ============================================================
       - name: Deploy
+        id: deploy
         if: ${{ inputs.action != 'Build' }}
         shell: powershell
         run: |
@@ -366,10 +373,12 @@ jobs:
               deploymentTimestamp     = (Get-Date -Format o)
             } | ConvertTo-Json | Set-Content -LiteralPath $env:STATE_FILE -Encoding UTF8
             Write-Host "Deployment succeeded for [$env:DEPLOY_BUILD]."
+            [IO.File]::AppendAllText($env:GITHUB_ENV, "DEPLOY_RESULT=success`n")
             exit 0
           }
 
           Write-Host "::error::Deployment failed with exit code [$rc]."
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "DEPLOY_RESULT=failed`n")
 
           # Deployer audit diagnostics
           Write-Host "::group::Deployer Failure Diagnostics"
@@ -390,35 +399,227 @@ jobs:
 
           # Automatic rollback (not when the failed action was itself a rollback)
           if ($env:INPUT_ACTION -eq 'Rollback') { Write-Host "::error::Rollback deployment failed."; exit 1 }
-          if (-not $env:LAST_BUILD) { Write-Host "::error::No previous successful build recorded. Auto-rollback skipped."; exit 1 }
+          if (-not $env:LAST_BUILD) {
+            Write-Host "::error::No previous successful build recorded. Auto-rollback skipped."
+            [IO.File]::AppendAllText($env:GITHUB_ENV, "DEPLOY_RESULT=failed-no-rollback`n")
+            exit 1
+          }
 
           Write-Host "::group::Automatic Rollback"
           Write-Host "Rolling back to [$env:LAST_BUILD]..."
           $rrc = Invoke-Deploy $env:LAST_BUILD
-          if ($rrc -eq 0) { Write-Host "::warning::Environment rolled back to [$env:LAST_BUILD]." }
-          else { Write-Host "::error::CRITICAL: Rollback to [$env:LAST_BUILD] also failed." }
+          if ($rrc -eq 0) {
+            Write-Host "::warning::Environment rolled back to [$env:LAST_BUILD]."
+            [IO.File]::AppendAllText($env:GITHUB_ENV, "DEPLOY_RESULT=rolled-back`nROLLED_BACK_TO=$env:LAST_BUILD`n")
+          } else {
+            Write-Host "::error::CRITICAL: Rollback to [$env:LAST_BUILD] also failed."
+            [IO.File]::AppendAllText($env:GITHUB_ENV, "DEPLOY_RESULT=rollback-failed`nROLLED_BACK_TO=$env:LAST_BUILD`n")
+          }
           Write-Host "::endgroup::"
           exit 1
 
       # ============================================================
-      # 6. Job summary
+      # 6. Job summary (always runs, shown on the run's Summary page)
       # ============================================================
       - name: Run Summary
         if: always()
         shell: powershell
+        env:
+          JOB_STATUS: ${{ job.status }}
+          OUT_VALIDATE: ${{ steps.validate.outcome }}
+          OUT_CHECKOUT: ${{ steps.checkout.outcome }}
+          OUT_PREPARE: ${{ steps.prepare.outcome }}
+          OUT_BUILD: ${{ steps.build.outcome }}
+          OUT_DEPLOY: ${{ steps.deploy.outcome }}
         run: |
-          function Val($v) { if ([string]::IsNullOrEmpty($v)) { 'N/A' } else { $v } }
-          @(
-            '## webMethods Demo CI/CD Summary'
-            ''
-            '| Parameter | Value |'
-            '|---|---|'
-            ('| **Action** | `{0}` |' -f $env:INPUT_ACTION)
-            ('| **Project** | `{0}` |' -f (Val $env:PROJECT_NAME))
-            ('| **Environment** | `{0}` |' -f $env:INPUT_ENV)
-            ('| **IS Group** | `{0}` |' -f (Val $env:TARGET_SERVER))
-            ('| **Scope** | `{0}` |' -f $env:INPUT_SCOPE)
-            ('| **Generated Build** | `{0}` |' -f (Val $env:GENERATED_BUILD))
-            ('| **Deployed Build** | `{0}` |' -f (Val $env:DEPLOY_BUILD))
-            ('| **Rollback Target** | `{0}` |' -f (Val $env:LAST_BUILD))
-          ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $ErrorActionPreference = 'Continue'
+          function Val($v) { if ([string]::IsNullOrWhiteSpace("$v")) { 'N/A' } else { "$v" } }
+          function Row($k, $v) { '| **{0}** | `{1}` |' -f $k, (Val $v) }
+          function Res($o) {
+            switch ($o) {
+              'success'   { 'Passed' }
+              'failure'   { 'FAILED' }
+              'skipped'   { 'Skipped' }
+              'cancelled' { 'Cancelled' }
+              default     { Val $o }
+            }
+          }
+          function Prop($file, $key) {
+            if (Test-Path -LiteralPath $file) {
+              $m = Select-String -LiteralPath $file -Pattern "^\s*$key\s*=(.*)$" | Select-Object -First 1
+              if ($m) { return $m.Matches[0].Groups[1].Value.Trim() }
+            }
+            return ''
+          }
+
+          $action   = $env:INPUT_ACTION
+          $isBuild  = $action -in 'Build', 'Build and Deploy'
+          $isDeploy = $action -ne 'Build'
+          $ok       = ($env:JOB_STATUS -eq 'success')
+          $status   = if ($ok) { 'SUCCEEDED' } elseif ($env:JOB_STATUS -eq 'cancelled') { 'CANCELLED' } else { 'FAILED' }
+          $build    = $env:GENERATED_BUILD
+          $deployed = $env:DEPLOY_BUILD
+          $result   = $env:DEPLOY_RESULT
+
+          # Duration
+          $dur = 'N/A'
+          if ($env:JOB_START) {
+            $s  = [DateTime]::Parse($env:JOB_START, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+            $ts = [DateTime]::UtcNow - $s
+            $dur = '{0}m {1:00}s' -f [int][math]::Floor($ts.TotalMinutes), $ts.Seconds
+          }
+          $sha = "$env:GITHUB_SHA"; if ($sha.Length -gt 7) { $sha = $sha.Substring(0, 7) }
+          $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+
+          # Where the deployment goes (from build-deploy.properties; passwords are never read)
+          $props = "$env:CICD_HOME/config/build-deploy.properties"
+          if ($env:IS_CLUSTER -eq 'true') {
+            $isTarget = 'cluster: node1 {0}:{1}, node2 {2}:{3}' -f (Prop $props 'clusterNode1Host'), (Prop $props 'clusterNode1Port'), (Prop $props 'clusterNode2Host'), (Prop $props 'clusterNode2Port')
+          } else {
+            $isTarget = 'standalone: {0}:{1}' -f (Prop $props 'testISHost'), (Prop $props 'testISPort')
+          }
+          $deployerAt = '{0}:{1}' -f (Prop $props 'deployerHost'), (Prop $props 'deployerPort')
+
+          # Deployment state after this run
+          $active = ''; $prevb = ''; $stamp = ''
+          if ($env:STATE_FILE -and (Test-Path -LiteralPath $env:STATE_FILE)) {
+            $st = Get-Content -LiteralPath $env:STATE_FILE -Raw | ConvertFrom-Json
+            $active = $st.lastSuccessfulBuild; $prevb = $st.previousSuccessfulBuild; $stamp = $st.deploymentTimestamp
+          }
+
+          # One-line outcome
+          $parts = @()
+          if ($isBuild) {
+            if ($build) { $parts += "built **$build** from $(Val $env:STAGED_COUNT) package(s)" }
+            else        { $parts += 'build did not complete' }
+          }
+          if ($isDeploy) {
+            switch ($result) {
+              'success'            { $parts += "deployed **$deployed** to **$($env:TARGET_SERVER)** ($($env:INPUT_ENV))" }
+              'rolled-back'        { $parts += "deployment of **$deployed** failed; environment rolled back to **$($env:ROLLED_BACK_TO)**" }
+              'rollback-failed'    { $parts += "deployment of **$deployed** failed and rollback to **$($env:ROLLED_BACK_TO)** also failed" }
+              'failed-no-rollback' { $parts += "deployment of **$deployed** failed; no previous build to roll back to" }
+              'failed'             { $parts += "deployment of **$deployed** failed" }
+              default              { $parts += 'deployment did not run' }
+            }
+          }
+          $headline = ($parts -join '; ')
+          $headline = $headline.Substring(0, 1).ToUpper() + $headline.Substring(1) + '.'
+
+          $L = New-Object System.Collections.Generic.List[string]
+          $L.Add("## webMethods CI/CD Summary - $status")
+          $L.Add('')
+          $L.Add($headline)
+          $L.Add('')
+
+          $L.Add('### Run')
+          $L.Add('| Item | Value |'); $L.Add('|---|---|')
+          $L.Add("| **Run** | [#$env:GITHUB_RUN_NUMBER]($runUrl) |")
+          $L.Add((Row 'Triggered by' $env:GITHUB_ACTOR))
+          $L.Add((Row 'Branch / commit' "$env:GITHUB_REF_NAME @ $sha"))
+          $L.Add((Row 'Runner' "$env:RUNNER_NAME ($env:COMPUTERNAME)"))
+          $L.Add((Row 'Duration' $dur))
+          $L.Add((Row 'Finished (UTC)' ([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))))
+          $L.Add('')
+
+          $L.Add('### Inputs')
+          $L.Add('| Input | Value |'); $L.Add('|---|---|')
+          $L.Add((Row 'Action' $action))
+          $L.Add((Row 'Project' $env:PROJECT_NAME))
+          $L.Add((Row 'Environment' $env:INPUT_ENV))
+          if ($isBuild) {
+            $L.Add((Row 'Package scope' $env:INPUT_SCOPE))
+            if ($env:INPUT_SCOPE -eq 'SELECTIVE') { $L.Add((Row 'Packages requested' $env:INPUT_PACKAGES)) }
+          }
+          if ($env:INPUT_BUILD) { $L.Add((Row 'Build requested' $env:INPUT_BUILD)) }
+          $L.Add((Row 'Target group requested' $env:INPUT_SERVER))
+          $L.Add('')
+
+          if ($isBuild) {
+            $L.Add('### Build')
+            $L.Add('| Item | Value |'); $L.Add('|---|---|')
+            $L.Add((Row 'Result' (Res $env:OUT_BUILD)))
+            $L.Add((Row 'Packages built' $env:STAGED_PACKAGES))
+            $L.Add((Row 'Packages staged at' "$env:ABE_SOURCE_DIR/packages"))
+            $L.Add((Row 'Build name' $build))
+            if ($build) {
+              $bp = "$env:BUILD_OUTPUT_DIR/$build"
+              $size = 'N/A'
+              if (Test-Path -LiteralPath $bp) {
+                $m = Get-ChildItem -LiteralPath $bp -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum
+                $size = '{0} files, {1:N1} MB' -f $m.Count, ($m.Sum / 1MB)
+              }
+              $L.Add((Row 'Build output location' $bp))
+              $L.Add((Row 'Build backup location' "$env:BUILD_BACKUP_DIR/$build"))
+              $L.Add((Row 'Build size' $size))
+            }
+            $L.Add('')
+          }
+
+          if ($isDeploy) {
+            $resText = switch ($result) {
+              'success'            { 'Succeeded' }
+              'rolled-back'        { "Failed - rolled back to $($env:ROLLED_BACK_TO)" }
+              'rollback-failed'    { 'Failed - rollback ALSO FAILED, manual action required' }
+              'failed-no-rollback' { 'Failed - no previous build to roll back to' }
+              'failed'             { 'Failed' }
+              default              { 'Not executed' }
+            }
+            $spec = "$env:CICD_SCRIPTS_HOME/build-and-deploy/run/ProjectAutomator/$($env:PROJECT_NAME)DeploymentSpec.xml"
+            $L.Add('### Deployment')
+            $L.Add('| Item | Value |'); $L.Add('|---|---|')
+            $L.Add((Row 'Result' $resText))
+            $L.Add((Row 'Environment' $env:INPUT_ENV))
+            $L.Add((Row 'IS target group / alias' $env:TARGET_SERVER))
+            $L.Add((Row 'IS server' $isTarget))
+            $L.Add((Row 'Deployer' $deployerAt))
+            $L.Add((Row 'Build deployed' $deployed))
+            if ($deployed) { $L.Add((Row 'Deployed from' "$env:BUILD_BACKUP_DIR/$deployed")) }
+            if (Test-Path -LiteralPath $spec) { $L.Add((Row 'Deployer spec' $spec)) }
+            $L.Add((Row 'Deployer reports' $env:DEPLOYER_REPORT_DIR))
+            $L.Add((Row 'Active build after this run' $active))
+            $L.Add((Row 'Previous build (rollback target)' $prevb))
+            $L.Add((Row 'State file' $env:STATE_FILE))
+            if ($stamp) { $L.Add((Row 'Last deployment time' $stamp)) }
+            $L.Add('')
+          }
+
+          $L.Add('### Step results')
+          $L.Add('| Step | Result |'); $L.Add('|---|---|')
+          $L.Add("| Validate & Resolve | $(Res $env:OUT_VALIDATE) |")
+          $L.Add("| Checkout Repository | $(Res $env:OUT_CHECKOUT) |")
+          $L.Add("| Prepare Build Source | $(Res $env:OUT_PREPARE) |")
+          $L.Add("| Build with ABE | $(Res $env:OUT_BUILD) |")
+          $L.Add("| Deploy | $(Res $env:OUT_DEPLOY) |")
+          $L.Add('')
+
+          if ($env:BUILD_BACKUP_DIR -and (Test-Path -LiteralPath $env:BUILD_BACKUP_DIR)) {
+            $recent = Get-ChildItem -LiteralPath $env:BUILD_BACKUP_DIR -Directory -Filter 'build.*' -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 5
+            if ($recent) {
+              $L.Add('### Recent builds for this project (usable for Deploy Existing Build / Rollback)')
+              $L.Add('| Build | Created |'); $L.Add('|---|---|')
+              foreach ($r in $recent) {
+                $created = $r.LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+                $L.Add(('| `{0}` | {1} |' -f $r.Name, $created))
+              }
+              $L.Add('')
+            }
+          }
+
+          if (-not $ok) {
+            $L.Add('### What to check')
+            if ($env:OUT_VALIDATE -eq 'failure') { $L.Add('- **Validate & Resolve** failed: check inputs, runner access to `C:\ibm-devops` and `C:\SoftwareAG11_ABE`, and that the CI/CD scripts exist.') }
+            if ($env:OUT_PREPARE  -eq 'failure') { $L.Add('- **Prepare Build Source** failed: check that the package names exist under `is/packages` in the branch you ran.') }
+            if ($env:OUT_BUILD    -eq 'failure') { $L.Add('- **Build with ABE** failed: open the step log for the Ant / ABE error.') }
+            if ($env:OUT_DEPLOY   -eq 'failure') { $L.Add('- **Deploy** failed: see the *Deployer Failure Diagnostics* group in the step log and the reports under the Deployer reports folder.') }
+            $L.Add("- Full log: [$runUrl]($runUrl)")
+            $L.Add('')
+          } elseif ($isDeploy -and $prevb) {
+            $L.Add("To undo this deployment, run this workflow with action **Rollback** and a blank build name (restores **$prevb**).")
+            $L.Add('')
+          }
+
+          $L | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          $L | ForEach-Object { Write-Host $_ }
+          exit 0
