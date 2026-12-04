@@ -349,11 +349,13 @@ jobs:
               '-f', $env:ANT_BUILD_FILE
               'deploy'
             )
-            & "$env:ANT_HOME/bin/ant.bat" @antArgs | Out-Host
+            & "$env:ANT_HOME/bin/ant.bat" @antArgs 2>&1 | Tee-Object -FilePath $antLog | Out-Host
             return $LASTEXITCODE
           }
 
+          $antLog = Join-Path $env:RUNNER_TEMP 'ant-deploy.log'
           Write-Host "Deploying build [$env:DEPLOY_BUILD] to IS Group [$env:TARGET_SERVER] ($env:INPUT_ENV)"
+          $deployStart = Get-Date
           $rc = Invoke-Deploy $env:DEPLOY_BUILD
 
           if ($rc -eq 0) {
@@ -382,10 +384,17 @@ jobs:
 
           # Deployer audit diagnostics
           Write-Host "::group::Deployer Failure Diagnostics"
+          Write-Host "Error lines from the Ant / Project Automator output:"
+          if (Test-Path -LiteralPath $antLog) {
+            Select-String -LiteralPath $antLog -Pattern 'ERROR|Exception|FAILED|Error Code|DEP\.\d|not found|refused|Unauthorized|Invalid|Cannot|Unable' |
+              Select-Object -First 40 | ForEach-Object { "  $($_.Line.Trim())" }
+          }
           $projectsDir = "$env:SAG_HOME/IntegrationServer/instances/default/packages/WmDeployer/pub/projects"
           $report = $null
           if (Test-Path -LiteralPath $projectsDir) {
+            # Only reports written during this run; older ones belong to other runs/projects
             $report = Get-ChildItem -LiteralPath $projectsDir -Recurse -File -Filter '*auditReport*.xml' -ErrorAction SilentlyContinue |
+              Where-Object { $_.LastWriteTime -ge $deployStart.AddSeconds(-5) } |
               Sort-Object LastWriteTime -Descending | Select-Object -First 1
           }
           if ($report) {
@@ -393,7 +402,7 @@ jobs:
             $hits = Select-String -LiteralPath $report.FullName -Pattern '<status>|<message>|<error>|<statusDescription>'
             if ($hits) { $hits | ForEach-Object { "$($_.LineNumber):$($_.Line)" } } else { Get-Content -LiteralPath $report.FullName }
           } else {
-            Write-Host "No auditReport.xml found."
+            Write-Host "No Deployer audit report was written during this run - Deployer did not get as far as deploying. See the error lines above and the Ant output earlier in this step."
           }
           Write-Host "::endgroup::"
 
